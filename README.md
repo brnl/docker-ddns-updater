@@ -263,6 +263,12 @@ that is an alias (CNAME) into another zone is checked with the resolver too,
 noted once in the log. With `networkPolicy.enabled`, port 53 egress is already
 allowed. Set `dnsAuthoritative: false` to always use the resolver.
 
+A wildcard hostname (`*.example.com`) is checked through a name it covers, a
+random label fixed per process (`ddns-check-<hex>.example.com`): the DNS
+resolver refuses `*` as a name, so the record would otherwise always look
+absent and be updated again at every recheck. Both ways of checking, at the
+authoritative nameservers and with the resolver, work like this.
+
 `dnsServer` selects that resolver (default: the cluster DNS). With the
 resolver, answers that contain only non-public addresses (split-horizon DNS)
 are ignored and reported on the status page; then point `dnsServer` at a
