@@ -45,13 +45,20 @@ func (p *fakeProvider) Update(_ context.Context, r provider.Request) (string, er
 type fakeResolver struct {
 	records map[string][]netip.Addr // network -> addrs
 	calls   int
+	hosts   []string // names looked up
 	err     error
 }
 
 func (r *fakeResolver) LookupNetIP(_ context.Context, network, host string) ([]netip.Addr, error) {
 	r.calls++
+	r.hosts = append(r.hosts, host)
 	if r.err != nil {
 		return nil, r.err
+	}
+	if strings.Contains(host, "*") {
+		// What Go's resolver does: "*" is not a valid name, so it answers
+		// "no such host" without asking any server.
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
 	}
 	if a := r.records[network]; len(a) > 0 {
 		return a, nil
@@ -146,6 +153,41 @@ func TestNoUpdateWhenDNSMatches(t *testing.T) {
 	f.u.Check(context.Background())
 	if len(f.prov.reqs) != 0 {
 		t.Fatalf("unexpected updates: %v", f.prov.reqs)
+	}
+}
+
+// A wildcard record is looked up through a name it covers: looked up as
+// "*.example.com" it always seemed absent, and was "updated" at every recheck.
+func TestWildcardHostname(t *testing.T) {
+	f := newFixture(time.Minute, ipdetect.IPv4)
+	f.u = New(Options{
+		Provider: f.prov, Detectors: []Detector{f.v4}, Hostnames: []string{"*.example.com"},
+		Interval: 10 * time.Second, DNSRecheckInterval: time.Minute,
+		Resolver: f.res, Logger: quiet(), Now: f.clk.now, Heartbeat: time.Hour,
+	})
+	f.res.records["ip4"] = []netip.Addr{ip("203.0.113.1")}
+	ctx := context.Background()
+	for range 3 {
+		f.u.Check(ctx)
+		f.clk.add(61 * time.Second) // past the DNS recheck interval
+	}
+	if len(f.prov.reqs) != 0 {
+		t.Fatalf("updated a wildcard record that is in sync: %v", f.prov.reqs)
+	}
+	if len(f.res.hosts) < 2 {
+		t.Fatalf("lookups = %v, want one per recheck", f.res.hosts)
+	}
+	for _, h := range f.res.hosts {
+		if h != f.res.hosts[0] || !strings.HasPrefix(h, "ddns-check-") || !strings.HasSuffix(h, ".example.com") {
+			t.Fatalf("looked up %q (all: %v), want one stable name under example.com", h, f.res.hosts)
+		}
+	}
+
+	// A real difference is still corrected, for the wildcard name itself.
+	f.res.records["ip4"] = []netip.Addr{ip("198.51.100.9")}
+	f.u.Check(ctx)
+	if len(f.prov.reqs) != 1 || f.prov.reqs[0].Hostname != "*.example.com" {
+		t.Fatalf("reqs = %v", f.prov.reqs)
 	}
 }
 

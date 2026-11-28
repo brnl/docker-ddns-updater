@@ -3,6 +3,8 @@ package updater
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -152,6 +154,10 @@ type Updater struct {
 
 	started       time.Time
 	lastHeartbeat time.Time
+
+	// wildcardProbe is the label a wildcard hostname's "*" is replaced by
+	// for DNS lookups; see lookupName.
+	wildcardProbe string
 }
 
 // New returns an Updater.
@@ -193,6 +199,7 @@ func New(opts Options) *Updater {
 		families:      families,
 		started:       now,
 		lastHeartbeat: now,
+		wildcardProbe: newWildcardProbe(),
 	}
 	u.publish()
 	return u
@@ -566,6 +573,28 @@ func (u *Updater) addrForRequest(detected map[ipdetect.Family]netip.Addr, fam ip
 	return u.current[fam] // zero if never detected or the family is disabled
 }
 
+// newWildcardProbe returns a random label that no zone will have a record
+// for. One per process, not one per lookup: dnscheck caches the zone per
+// name, and a fresh name every time would grow that cache without bound.
+func newWildcardProbe() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b) // never fails (crypto/rand panics instead)
+	return "ddns-check-" + hex.EncodeToString(b)
+}
+
+// lookupName is the name to look hostname up as. A wildcard ("*.example.com")
+// cannot be looked up as is: Go's resolver rejects "*" as an invalid name
+// and answers "no such host" without asking any server — so the record looked
+// absent and was "updated" at every DNS recheck, the storm a provider blocks
+// as abuse. Any name the wildcard covers gets its records (RFC 4592), so a
+// label that exists nowhere is looked up instead.
+func (u *Updater) lookupName(hostname string) string {
+	if rest, ok := strings.CutPrefix(hostname, "*."); ok {
+		return u.wildcardProbe + "." + rest
+	}
+	return hostname
+}
+
 // lookupDNS refreshes st.known from the published records.
 //
 // Only public addresses count as published records. A resolver that only
@@ -579,9 +608,12 @@ func (u *Updater) lookupDNS(ctx context.Context, hostname string, st *hostState,
 		if fam == ipdetect.IPv6 {
 			network = "ip6"
 		}
-		addrs, err := u.opts.Resolver.LookupNetIP(ctx, network, hostname)
+		addrs, err := u.opts.Resolver.LookupNetIP(ctx, network, u.lookupName(hostname))
 		tr, now := st.lookupErr[fam], u.opts.Now()
 		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) {
+			dnsErr.Name = hostname // not the probe name, in logs and the status page
+		}
 		if err != nil && !(errors.As(err, &dnsErr) && dnsErr.IsNotFound) {
 			if ctx.Err() == nil {
 				if ev := tr.Fail(now, err.Error()); ev != condlog.None {
